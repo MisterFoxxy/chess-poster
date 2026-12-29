@@ -17,12 +17,15 @@ Telegram: пост с картинкой уходит в канал, когда 
 поля poll и poll_options, сразу под постом бот публикует опрос (с poll_correct — викторину),
 см. poll_of() ниже. В ВК опрос не отправляется.
 
-ВКонтакте: ключ сообщества не умеет прикреплять картинки к записям на стене.
-Поэтому по умолчанию (VK_MODE=schedule) действует схема «текст в отложку, картинка в личку»:
-  * за VK_AHEAD_DAYS дней (по умолчанию 3) до времени when текст поста ставится в
-    ОТЛОЖЕННЫЕ записи группы без картинки, дальше ВК публикует его сам;
-  * картинка в этот момент приходит владельцу в личку Telegram (TELEGRAM_OWNER_ID)
-    со ссылкой на запись, её остаётся прикрепить вручную («Редактировать»);
+ВКонтакте (VK_MODE=schedule, по умолчанию):
+  * за VK_AHEAD_DAYS дней (по умолчанию 3) до времени when пост с картинкой ставится в
+    ОТЛОЖЕННЫЕ записи группы, дальше ВК публикует его сам;
+  * загрузка фото прямо на стену ключу сообщества запрещена, поэтому картинка загружается
+    как фото для сообщений группы и прикрепляется к записи. Ключу нужны права
+    «Стена», «Фотографии» и «Сообщения сообщества»;
+  * если прикрепить картинку не вышло, запись выходит без неё, а картинка приходит владельцу
+    в личку Telegram (TELEGRAM_OWNER_ID) с причиной и ссылкой на запись;
+  * если ВК не дал проверить, что картинка на месте, она тоже приходит в личку с просьбой глянуть;
   * если на это время в ВК уже стоит такая же запись (например, после повторного запуска),
     бот её не дублирует и присылает только картинку;
   * если ВК запись не принял по другой причине, бот присылает владельцу в личку полный пост
@@ -239,19 +242,67 @@ def vk_call(method, **params):
     params["v"] = VK_VERSION
     data = requests.post(VK_API + method, data=params, timeout=30).json()
     if "error" in data:
-        raise RuntimeError(f"VK {method}: {data['error'].get('error_msg')}")
+        raise VKError(f"VK {method}: {data['error'].get('error_msg')}")
     return data["response"]
 
 
-def send_vk(text, publish_ts=None):
-    """Запись на стене группы (только текст: ключ сообщества не может прикрепить картинку).
+class VKError(RuntimeError):
+    """ВК ответил отказом (запрос дошёл и точно не выполнен)."""
+
+
+def vk_upload_photo(image):
+    """Загружает картинку как фото для сообщений группы и возвращает строку-вложение.
+    Нужны права ключа «Фотографии» и «Сообщения сообщества»."""
+    import requests
+
+    server = vk_call("photos.getMessagesUploadServer")
+    with open(image, "rb") as f:
+        up = requests.post(server["upload_url"], files={"photo": f}, timeout=60).json()
+    if up.get("photo") in (None, "", "[]"):
+        raise RuntimeError("ВК не принял файл картинки")
+    saved = vk_call("photos.saveMessagesPhoto", photo=up["photo"], server=up["server"], hash=up["hash"])[0]
+    key = f"_{saved['access_key']}" if saved.get("access_key") else ""
+    return f"photo{saved['owner_id']}_{saved['id']}{key}"
+
+
+def vk_has_photo(post_id):
+    """True/False: есть ли фото у записи; None: ВК не дал проверить."""
+    try:
+        resp = vk_call("wall.getById", posts=f"-{int(os.environ['VK_GROUP_ID'])}_{post_id}")
+        items = resp.get("items", []) if isinstance(resp, dict) else resp
+        if not items:
+            return None
+        return any(a.get("type") == "photo" for a in items[0].get("attachments", []))
+    except Exception:
+        return None
+
+
+def send_vk(text, image=None, publish_ts=None):
+    """Запись на стене группы, по возможности с картинкой.
     С publish_ts (unixtime) запись становится отложенной: ВК сам опубликует её в это время.
-    Возвращает id записи."""
+    Возвращает (id записи, состояние картинки, причина). Состояние:
+    ok (на месте), unchecked (прикреплена, но проверить нельзя), no (записи без картинки)."""
     group_id = int(os.environ["VK_GROUP_ID"])
     params = {"owner_id": -group_id, "from_group": 1, "message": text}
     if publish_ts:
         params["publish_date"] = int(publish_ts)
-    return vk_call("wall.post", **params).get("post_id")
+    if not image:
+        return vk_call("wall.post", **params).get("post_id"), "no", None
+    try:
+        attachment = vk_upload_photo(image)
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+        return vk_call("wall.post", **params).get("post_id"), "no", reason
+    try:
+        post_id = vk_call("wall.post", attachments=attachment, **params).get("post_id")
+    except VKError as exc:
+        if "already scheduled" in str(exc).lower():
+            raise
+        return vk_call("wall.post", **params).get("post_id"), "no", str(exc)
+    has = vk_has_photo(post_id)
+    if has is False:
+        return post_id, "no", "ВК принял запись, но картинку не показал"
+    return post_id, ("ok" if has else "unchecked"), None
 
 
 def _norm(text):
@@ -356,6 +407,7 @@ def run(dry_run):
                     todo.append(target)
         has_pic = bool(meta.get("image") or meta.get("card"))
         vk_text = bool(vk_post)  # текст поста стоит в ВК
+        vk_pic, vk_pic_reason = meta.get("vk_image", "no"), None
         dm_pending = ("vk" in done and vk_text and has_pic and owner_ok
                       and meta.get("vk_image_dm") != "yes")
         if not todo and not dm_pending:
@@ -379,7 +431,7 @@ def run(dry_run):
                     how = "весь пост вам в личку (публикуете сами)"
                 elif target == "vk":
                     how = ("в отложенные записи на " + meta["when"]) if scheduled else "сразу"
-                    how += ", картинка вам в личку"
+                    how += ", с картинкой" if has_pic else ""
                 else:
                     how = "публикация" + (", опрос: " + poll_of(meta)["question"] if poll_of(meta) else "")
                 print(f"[dry-run] {path.name} -> {target} ({how}): {len(body)} симв., картинка: {image or 'нет'}")
@@ -400,11 +452,21 @@ def run(dry_run):
                     note = "ВК: весь пост отправлен вам в личку Telegram"
                 else:
                     try:
-                        vk_post = send_vk(body, publish_ts=when.timestamp() if scheduled else None)
+                        vk_post, vk_pic, vk_pic_reason = send_vk(
+                            body, image_path, publish_ts=when.timestamp() if scheduled else None)
                         updates["vk_post"] = str(vk_post)
+                        if image_path:
+                            updates["vk_image"] = vk_pic
+                            if vk_pic == "ok":  # картинка на месте, в личку её слать не нужно
+                                updates["vk_image_dm"] = "yes"
+                                meta["vk_image_dm"] = "yes"
+                        if vk_pic_reason:
+                            print(f"[{path.name}] ВК, картинка: {vk_pic_reason}", file=sys.stderr)
                         vk_text = True
                         note = (f"ВК: поставлено в отложку на {meta['when']}" if scheduled
-                                else "ВК: опубликовано сразу") + f" (запись {vk_post})"
+                                else "ВК: опубликовано сразу") + f" (запись {vk_post}"
+                        note += {"ok": ", с картинкой)", "unchecked": ", картинка прикреплена, не проверена)",
+                                 "no": ", без картинки)"}[vk_pic]
                     except Exception as vk_exc:
                         if scheduled and "already scheduled" in str(vk_exc).lower():
                             # на это время в ВК уже стоит запись: проверяем, что это наш текст
@@ -444,12 +506,13 @@ def run(dry_run):
         dm_failed = False
         if "vk" in done and vk_text and image_path and meta.get("vk_image_dm") != "yes":
             if dry_run:
-                print(f"[dry-run] {path.name}: картинка придёт вам в личку Telegram")
+                print(f"[dry-run] {path.name}: если картинка не прикрепится, она придёт вам в личку Telegram")
             elif not owner_ok:
                 print(f"[{path.name}] картинка для ВК не отправлена: не задан TELEGRAM_OWNER_ID", file=sys.stderr)
             else:
                 try:
-                    send_image_to_owner(image_path, owner_caption(body, when, when > now, vk_post))
+                    send_image_to_owner(image_path, owner_caption(body, when, when > now, vk_post,
+                                                                  vk_pic == "unchecked", vk_pic_reason))
                     save_meta(path, {"vk_image_dm": "yes"})
                     sent_any = True
                     print(f"[{path.name}] картинка для ВК отправлена в личку")
@@ -464,18 +527,23 @@ def run(dry_run):
         print("Нечего публиковать.")
 
 
-def owner_caption(body, when, scheduled, vk_post):
+def owner_caption(body, when, scheduled, vk_post, attached=False, reason=None):
     """Подпись к картинке, которую владелец получает в личку."""
     first = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
     if len(first) > 80:
         first = first[:77] + "…"
     lines = ["🖼 Картинка для поста в ВК", f"«{first}»", f"Время публикации: {when.strftime('%d.%m %H:%M')} (МСК)"]
-    if scheduled:
+    if attached:
+        lines.append("Бот уже прикрепил эту картинку к записи, но проверить это ВК не дал. "
+                     "Откройте запись и гляньте. Если картинки нет, добавьте её через «Редактировать».")
+    elif scheduled:
         lines.append("Текст уже стоит в отложенных записях группы. Откройте запись, "
                      "нажмите «Редактировать», прикрепите эту картинку и сохраните.")
     else:
         lines.append("Запись уже опубликована без картинки. Откройте её, нажмите "
                      "«Редактировать» и прикрепите эту картинку.")
+    if reason:
+        lines.append(f"⚠️ Почему бот не прикрепил сам: {reason[:300]}")
     if vk_post:
         lines.append(f"https://vk.com/wall-{os.environ['VK_GROUP_ID']}_{vk_post}")
     else:
