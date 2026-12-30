@@ -5,13 +5,13 @@
 Каждый запуск (раз в 5 минут вместе с публикатором) смотрит расписание content/schedule.json
 и заполняет свободные слоты на ближайшие horizon_days дней (по умолчанию 14):
 
-  * Пн 19:00 — «Задача дня» (мат в 1-2 хода) из банка content/puzzles.json;
-  * на следующий день в 12:00 — «Ответ на задачу» к ней (для любой задачи из банка,
-    в том числе написанной вручную: ищется по расположению фигур);
-  * Чт 19:00 — советы тренера или советы родителям (по очереди);
-  * Сб 12:00 — термин, вопрос-голосование или факт (по очереди);
-  * Вс 18:00 — пост о школе (набор, пробное занятие, польза шахмат). Если на это время
-    есть ваш живой пост (итоги турнира, фото с занятий), бот слот пропускает.
+  * Пн 19:00 — задача из банка content/puzzles.json, каждую неделю другого вида. В Telegram решение
+    спрятано под спойлером в самом посте, в ВК ответ выходит на следующий день в 12:00;
+  * Чт 19:00 — победа ученика из content/stories.json, если там есть новая. Если нет, по очереди:
+    партия-ловушка, советы тренера, советы родителям;
+  * Сб 12:00 — вопрос-голосование, термин или факт (по очереди);
+  * Вс 18:00, раз в две недели — объявление о наборе в школу. Если на это время есть ваш живой
+    пост, бот слот пропускает.
 
 Ссылка на запись ставится только в посты о школе и в рубрики из списка cta_kinds
 в content/schedule.json (по умолчанию список пустой — без рекламы в каждом посте).
@@ -102,6 +102,22 @@ def slot_free(dt, posts, ignore=None):
 
 # ---------- тексты постов ----------
 
+# Подписи меняются от поста к посту, чтобы не повторять одно и то же слово в слово
+PUZZLE_HEADS = ["Задача на вечер", "Кто найдёт первым?", "Задача недели", "Разомнёмся"]
+PUZZLE_ENDS = ["Пишите первый ход в комментариях.", "Покажите ребёнку: кто найдёт быстрее, вы или он?",
+               "Засеките время. Сколько минут вам понадобилось?", "Решили? Напишите ход, но не подсказывайте остальным, почему именно он.",
+               "Попробуйте решить без доски, только глазами."]
+ANSWER_ENDS = ["Кто нашёл сам?", "Сошлось с вашим ответом?", "Кто решил быстрее: вы или ребёнок?", "Какой ход вы пробовали первым?"]
+TIPS_ENDS = ["Что из этого для вас самое трудное?", "Сохраните и проверьте себя в следующей партии.",
+             "Какой пункт добавили бы вы?", "Пусть ребёнок выберет один пункт и попробует его сегодня."]
+PARENT_ENDS = ["А как у вас?", "Узнали свой диалог?", "Что говорите в таких случаях вы?", "Перешлите тому, кто сегодня ждёт ребёнка с турнира."]
+FACT_ENDS = ["Знали?", "Проверьте друзей: кто знает?", "Расскажите сегодня за ужином.", "А какой шахматный факт удивил вас?"]
+
+
+def one_of(options, item):
+    return options[int(item["id"]) % len(options)]
+
+
 class Texts:
     def __init__(self, cfg, cta):
         self.url = cfg["url"]
@@ -122,12 +138,13 @@ class Texts:
     def puzzle(self, pz, state):
         side = "Белые" if pz["side"] == "w" else "Чёрные"
         goal = pz["goal"][0].lower() + pz["goal"][1:]
-        out = [f"♟ Задача дня: {goal}", "", f"{side} начинают и {pz['task']}."]
+        head = one_of(PUZZLE_HEADS, pz)
+        out = [f"♟ {head} {pz['goal']}" if head.endswith("?") else f"♟ {head}: {goal}", "", f"{side} начинают и {pz['task']}."]
         if pz.get("intro"):
             out += [pz["intro"]]
         elif pz.get("caption"):
             out += [f"Позиция получилась после ходов: {pz['caption']}."]
-        out += ["", "Найдите решение и напишите ответ в комментариях. Правильный ответ покажем завтра в 12:00."]
+        out += ["", one_of(PUZZLE_ENDS, pz)]
         return self.finish(out, "puzzle", state)
 
     def answer(self, pz, state):
@@ -139,7 +156,7 @@ class Texts:
             out += [f"Правильный ход: {pz['san']}", "", expl]
         if pz.get("name") and pz["name"].lower() not in expl.lower():
             out += ["", f"📚 Знаменитая позиция: «{pz['name']}»."]
-        out += ["", "Получилось найти решение? Расскажите в комментариях!"]
+        out += ["", one_of(ANSWER_ENDS, pz)]
         return self.finish(out, "answer", state)
 
     def _numbered(self, lines):
@@ -153,21 +170,21 @@ class Texts:
         out = [f"♟ {tip['title']}", ""] + self._numbered(tip["lines"])
         if tip.get("note"):
             out += ["", sentence(tip["note"])]
-        out += ["", "А какой совет пригодился бы вам? Напишите в комментариях 👇"]
+        out += ["", one_of(TIPS_ENDS, tip)]
         return self.finish(out, "tips", state)
 
     def parents(self, tip, state):
         out = [f"👨‍👩‍👧 Родителям: {tip['title']}", ""] + self._numbered(tip["lines"])
         if tip.get("note"):
             out += ["", sentence(tip["note"])]
-        out += ["", "А как это устроено у вас дома? Поделитесь в комментариях 👇"]
+        out += ["", one_of(PARENT_ENDS, tip)]
         return self.finish(out, "parents", state)
 
     def fact(self, fact, state):
-        out = ["💡 Шахматный факт", "", sentence(fact["title"])]
+        out = ["📰 Шахматный вестник", "", sentence(fact["title"])]
         if fact.get("note"):
             out.append(sentence(fact["note"]))
-        out += ["", "Знали об этом раньше?"]
+        out += ["", one_of(FACT_ENDS, fact)]
         return self.finish(out, "fact", state)
 
     def term(self, term, state):
@@ -179,6 +196,13 @@ class Texts:
         out = [f"❓ Вопрос дня: {q['title']}", "", f"А — {q['a']}", f"Б — {q['b']}", "",
                "Ваш выбор — А или Б? Объясните в комментариях, почему!"]
         return self.finish(out, "quiz", state)
+
+    def game(self, game, state):
+        moves = " ".join(f"{i}. {m}" for i, m in enumerate(game["moves"].split("|"), 1))
+        return self.finish([f"📝 {game['title']}", "", game["text"], "", f"Вся партия: {moves}"], "game", state)
+
+    def story(self, story, state):
+        return story["text"]
 
     def promo(self, promo, state):
         return promo["text"].replace("{url}", self.url)
@@ -221,8 +245,8 @@ def poll_fields(kind, item):
     return {"poll": "Какая фигура делает первый ход решения?",
             "poll_options": " | ".join(PIECE_NAMES[p] for p in options),
             "poll_correct": str(options.index(right)),
-            "poll_note": "Полное решение покажем завтра в 12:00",
-            "poll_hint": "👇 Под постом — викторина-подсказка: угадайте, какая фигура ходит первой!"}
+            "poll_note": "Полное решение спрятано в посте под спойлером",
+            "poll_hint": "👇 Под постом подсказка: угадайте, какая фигура ходит первой."}
 
 
 def card_fields(kind, item, side_flip=None):
@@ -238,6 +262,14 @@ def card_fields(kind, item, side_flip=None):
         h = {"card": "tips", "title": item["title"], "lines": " | ".join(item["lines"]),
              "note": item.get("note", ""), "theme": item.get("theme", "")}
         return h
+    if kind == "game":
+        return {"card": "game", "title": item["title"], "moves": item["moves"], "mark": item["mark"], "note": item["note"]}
+    if kind == "story":
+        h = {"card": "win"}
+        h.update({k: item[k] for k in ("title", "subtitle", "name", "place", "table", "photo") if item.get(k)})
+        return h
+    if kind == "parents" and item.get("chat"):
+        return {"card": "chat", "title": item["chat_title"], "chat": item["chat"], "note": item.get("note", "")}
     if kind == "parents":
         return {"card": "tips", "tag": "РОДИТЕЛЯМ", "title": item["title"], "lines": " | ".join(item["lines"]),
                 "note": item.get("note", ""), "theme": item.get("theme", "")}
@@ -263,7 +295,8 @@ def card_fields(kind, item, side_flip=None):
 # ---------- банки контента ----------
 
 BANK_FILES = {"puzzle": "puzzles.json", "tips": "tips.json", "fact": "facts.json", "term": "terms.json",
-              "quiz": "quiz.json", "promo": "promos.json", "parents": "parents.json"}
+              "quiz": "quiz.json", "promo": "promos.json", "parents": "parents.json", "game": "games.json",
+              "story": "stories.json"}
 
 # рубрики, в которых заготовка не берётся, если её тема уже встречалась в недавних постах (в том числе ручных)
 DEDUP_KINDS = {"tips", "parents", "fact", "term", "quiz"}
@@ -299,6 +332,10 @@ def pick_item(kind, banks, state, taken_fens, notes, recent_texts=()):
         avail = [it for it in bank if not (kind == "puzzle" and placement(it["fen"]) in taken_fens)] or bank
         avail = [it for it in avail if not repeated(it)] or avail
     item = avail[0]
+    if kind == "puzzle":  # вид задачи, которого дольше всего не было
+        by_id = {it["id"]: it["kind"] for it in bank}
+        recent = [by_id.get(i) for i in reversed(used)]
+        item = max(avail, key=lambda it: recent.index(it["kind"]) if it["kind"] in recent else len(recent) + 1)
     used.append(item["id"])
     return item
 
@@ -334,6 +371,36 @@ def load_state(path):
     return state
 
 
+def refresh(now, posts, state, cfg):
+    """Один раз после смены оформления (число design в schedule.json) убирает будущие автопосты,
+    которые ещё никуда не ушли, чтобы планировщик создал их заново в новом виде."""
+    if state.get("design") == cfg.get("design"):
+        return posts
+    kept = []
+    for p in posts:
+        m = p["meta"]
+        if (m.get("source") != "auto" or m.get("status") != "approved" or m.get("sent_to") or m.get("vk_post")
+                or p["when"] is None or p["when"] <= now + LEAD):
+            kept.append(p)
+            continue
+        name = p["path"].name
+        p["path"].unlink()
+        state["slots"] = {k: v for k, v in state["slots"].items() if v != name}
+        state["answers"] = {k: v for k, v in state["answers"].items() if name not in (k, v)}
+        kind, _, num = m.get("content", "").partition("-")
+        if num.isdigit() and int(num) in state["used"].get(kind, []):
+            state["used"][kind].remove(int(num))
+    # очередь рубрик продолжаем с той, что идёт после последнего оставшегося поста
+    for slot in cfg["slots"]:
+        if isinstance(slot["kind"], list):
+            last = [p["meta"].get("content", "").partition("-")[0] for p in sorted(
+                (p for p in kept if p["when"] and p["meta"].get("slot", "").endswith("|" + slot["day"])), key=lambda p: p["when"])
+                if p["when"] > now]
+            state["rot"][slot["day"]] = slot["kind"].index(last[-1]) + 1 if last and last[-1] in slot["kind"] else 0
+    state["design"] = cfg.get("design")
+    return kept
+
+
 def plan(now, posts_dir, state_path, dry_run=False, status="approved", horizon_days=None):
     """Создаёт недостающие посты. Возвращает список (файл, время, описание) созданных."""
     cfg = load_json("schedule.json")
@@ -342,6 +409,8 @@ def plan(now, posts_dir, state_path, dry_run=False, status="approved", horizon_d
     state = load_state(state_path)
     horizon = timedelta(days=float(horizon_days or cfg.get("horizon_days", 14)))
     posts = scan(posts_dir)
+    if not dry_run:
+        posts = refresh(now, posts, state, cfg)
     by_fen = {placement(pz["fen"]): pz for pz in banks["puzzle"]}
     taken = {placement(p["meta"].get("fen", "")) for p in posts if p["meta"].get("card") == "puzzle"}
     notes, created = [], []
@@ -372,6 +441,9 @@ def plan(now, posts_dir, state_path, dry_run=False, status="approved", horizon_d
         for slot in cfg["slots"]:
             if WEEKDAYS[day.weekday()] != slot["day"]:
                 continue
+            every = int(slot.get("every_weeks", 1))
+            if every > 1 and ((day - datetime.strptime(slot["from"], "%Y-%m-%d").date()).days // 7) % every:
+                continue
             hh, mm = map(int, slot["time"].split(":"))
             when = datetime.combine(day, time(hh, mm), tzinfo=publisher.tz())
             key = f"{day.isoformat()}|{slot['day']}"
@@ -382,16 +454,24 @@ def plan(now, posts_dir, state_path, dry_run=False, status="approved", horizon_d
             kinds = slot["kind"] if isinstance(slot["kind"], list) else [slot["kind"]]
             start = state["rot"].get(slot["day"], 0)
             kind = kinds[start % len(kinds)]
+            first = slot.get("first")  # рубрика, которая идёт вне очереди, пока в ней есть новое
+            if first and any(it["id"] not in state["used"].get(first, []) for it in banks[first]):
+                kind = first
             since = now - timedelta(days=DEDUP_DAYS)
             recent = [norm_text(p["meta"].get("title", "") + " " + p["body"]) for p in posts
                       if p["when"] is not None and p["when"] >= since
                       and p["meta"].get("status") not in ("cancelled", "skipped")]
             item = pick_item(kind, banks, state, taken, notes, recent)
-            state["rot"][slot["day"]] = start + 1
+            if kind != first:
+                state["rot"][slot["day"]] = start + 1
             if kind == "puzzle":
                 taken.add(placement(item["fen"]))
             body = getattr(texts, kind)(item, state)
-            name = create(when, kind, item, {"slot": key, "content": f"{kind}-{item['id']}"}, body)
+            extra = {"slot": key, "content": f"{kind}-{item['id']}"}
+            if kind == "puzzle":
+                extra["tg_spoiler"] = item["explain"]
+                extra["vk_hint"] = "Ответ покажем завтра в 12:00."
+            name = create(when, kind, item, extra, body)
             state["slots"][key] = name
         day += timedelta(days=1)
 
@@ -420,6 +500,8 @@ def plan(now, posts_dir, state_path, dry_run=False, status="approved", horizon_d
                   "card": "answer", "title": "ОТВЕТ НА ЗАДАЧУ", "subtitle": "Вчерашняя задача",
                   "fen": pz["fen"], "move": pz["move"], "san": pz["san"], "result": pz["result"],
                   "mate": pz["mate"], "flip": flip, "targets": " ".join(pz.get("targets", []))}
+        if meta.get("tg_spoiler"):  # в Telegram решение уже есть под спойлером
+            header["to"] = "vk"
         name = create(when, "answer", pz, header, texts.answer(pz, state))
         state["answers"][p["path"].name] = name
 

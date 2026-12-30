@@ -140,7 +140,15 @@ def telegram_text(body, meta):
     return f"{body}\n\n{hint}" if hint and poll_of(meta) else body
 
 
-def send_telegram(text, image, poll=None):
+def vk_text_of(body, meta):
+    """Текст для ВК: к посту добавляется строка vk_hint, если она есть."""
+    hint = meta.get("vk_hint", "").strip()
+    return f"{body}\n\n{hint}" if hint else body
+
+
+def send_telegram(text, image, poll=None, spoiler=""):
+    """spoiler: решение, которое в Telegram скрыто, пока на него не нажмут (поле tg_spoiler)."""
+    import html
     import json
     import requests
 
@@ -153,20 +161,26 @@ def send_telegram(text, image, poll=None):
         if not data.get("ok"):
             raise RuntimeError(f"Telegram: {data.get('description')}")
 
+    plain, mode = text, {}
+    if spoiler:
+        plain = f"{text}\n\n{spoiler}"
+        text = f"{html.escape(text, quote=False)}\n\n<tg-spoiler>{html.escape(spoiler, quote=False)}</tg-spoiler>"
+        mode = {"parse_mode": "HTML"}
+
     def send_post():
         if image:
-            caption = text if len(text) <= TG_CAPTION_LIMIT else ""
+            caption = text if len(plain) <= TG_CAPTION_LIMIT else ""
             with open(image, "rb") as f:
                 resp = requests.post(
                     api + "sendPhoto",
-                    data={"chat_id": chat_id, "caption": caption},
+                    data={"chat_id": chat_id, "caption": caption, **mode},
                     files={"photo": f},
                     timeout=60,
                 )
             check(resp)
             if caption:
                 return
-        resp = requests.post(api + "sendMessage", data={"chat_id": chat_id, "text": text}, timeout=30)
+        resp = requests.post(api + "sendMessage", data={"chat_id": chat_id, "text": text, **mode}, timeout=30)
         check(resp)
 
     send_post()
@@ -445,15 +459,15 @@ def run(dry_run):
             try:
                 if target == "telegram":
                     poll = poll_of(meta)
-                    send_telegram(telegram_text(body, meta), image_path, poll)
+                    send_telegram(telegram_text(body, meta), image_path, poll, meta.get("tg_spoiler", ""))
                     note = "отправлено в telegram" + (" (с опросом)" if poll else "")
                 elif vk_mode() == "manual":
-                    send_vk_manual(body, image_path, when, due)
+                    send_vk_manual(vk_text_of(body, meta), image_path, when, due)
                     note = "ВК: весь пост отправлен вам в личку Telegram"
                 else:
                     try:
                         vk_post, vk_pic, vk_pic_reason = send_vk(
-                            body, image_path, publish_ts=when.timestamp() if scheduled else None)
+                            vk_text_of(body, meta), image_path, publish_ts=when.timestamp() if scheduled else None)
                         updates["vk_post"] = str(vk_post)
                         if image_path:
                             updates["vk_image"] = vk_pic
@@ -489,7 +503,7 @@ def run(dry_run):
                                 raise vk_exc
                             # ВК запись не принял: отдаём владельцу полный пост, чтобы он ничего не потерял
                             print(f"[{path.name}] ВК не принял запись: {vk_exc}", file=sys.stderr)
-                            send_vk_manual(body, image_path, when, due, reason=str(vk_exc))
+                            send_vk_manual(vk_text_of(body, meta), image_path, when, due, reason=str(vk_exc))
                             updates["vk_manual"] = "yes"
                             vk_post = None
                             note = "ВК: запись не принята, полный пост отправлен вам в личку Telegram"

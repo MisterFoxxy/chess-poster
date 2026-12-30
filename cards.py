@@ -21,6 +21,7 @@
 """
 import hashlib
 import re
+import sys
 from pathlib import Path
 
 from PIL import Image, ImageDraw
@@ -501,6 +502,8 @@ KINDS = {
     "puzzle": _puzzle, "answer": _answer, "tips": _tips, "steps": _steps, "ticket": _ticket,
     "fact": _fact, "term": _term, "quiz": _quiz,
     "announce": _legacy("announce"), "list": _legacy("list"),
+    # новые виды рисует cards_web.py, здесь запасной вариант на случай сбоя
+    "game": _fact, "chat": _fact, "win": _fact, "notice": _fact,
 }
 
 
@@ -513,6 +516,15 @@ def make_card(meta, out_path):
         raise ValueError("для картинки нужно поле title:")
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    # новые карточки в цветах школы; если нарисовать их не вышло, работает старый вид ниже
+    try:
+        import cards_web
+        if kind in cards_web.KINDS:
+            return cards_web.render(meta, out_path)
+    except Exception as exc:
+        print(f"новая карточка «{kind}» не нарисована ({exc}), рисую по-старому", file=sys.stderr)
+        tags = {"game": "Партия", "chat": "Родителям", "win": "Поздравляем", "notice": "Набор открыт"}
+        meta = {"tag": tags[kind].upper(), **meta} if kind in tags else meta
     res = KINDS[kind](meta)
     if getattr(KINDS[kind], "legacy", False):
         res.save(out_path)  # старые виды возвращают готовую картинку PIL
